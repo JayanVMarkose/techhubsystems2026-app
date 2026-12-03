@@ -10,6 +10,11 @@
       "prefix": "app",
       "architect": {
         "build": {
+          "configurations": {
+  "production": {
+    "outputHashing": "all"
+  }
+},
           "builder": "@angular-devkit/build-angular:application",
           "options": {
             "outputPath": "dist/tech-hub-systems/browser",
