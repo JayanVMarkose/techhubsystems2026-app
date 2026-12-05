@@ -31,8 +31,8 @@ export interface MenuLayoutConfig {
 
 @Injectable({ providedIn: 'root' })
 export class ShopService {
-  readonly serverOrigin = 'http://localhost:5000';
-  private baseUrl = 'http://localhost:5000/api/shop';
+  readonly serverOrigin = 'https://techhubsystems2026-app.onrender.com';
+  private baseUrl = 'https://techhubsystems2026-app.onrender.com';
   private userSubject = new BehaviorSubject<any>(JSON.parse(localStorage.getItem('techHubUser') || 'null'));
   currentUser$ = this.userSubject.asObservable();
 
