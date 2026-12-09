@@ -1,3 +1,5 @@
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using ClosedXML.Excel;
 using TechHubApi.Models;
@@ -8,10 +10,100 @@ public class ExcelDbService
 {
     private readonly string _filePath;
     private readonly object _lock = new();
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger<ExcelDbService> _logger;
 
-    public ExcelDbService(IWebHostEnvironment env)
+    public ExcelDbService(
+        IWebHostEnvironment env,
+        IHttpClientFactory httpClientFactory,
+        ILogger<ExcelDbService> logger)
     {
         _filePath = Path.Combine(env.ContentRootPath, "Data", "TechHubDB.xlsx");
+        _httpClientFactory = httpClientFactory;
+        _logger = logger;
+    }
+
+    private void SaveAndSync(XLWorkbook wb, string commitMessage = "Update TechHubDB.xlsx from app")
+    {
+        wb.Save();
+        byte[] fileBytes = File.ReadAllBytes(_filePath);
+        SyncToGitHubAsync(fileBytes, commitMessage).GetAwaiter().GetResult();
+    }
+
+    private async Task SyncToGitHubAsync(byte[] fileBytes, string commitMessage)
+    {
+        var token = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+        var owner = Environment.GetEnvironmentVariable("GITHUB_OWNER");
+        var repo = Environment.GetEnvironmentVariable("GITHUB_REPO");
+        var branch = Environment.GetEnvironmentVariable("GITHUB_BRANCH") ?? "main";
+        var path = Environment.GetEnvironmentVariable("GITHUB_EXCEL_PATH") ?? "Data/TechHubDB.xlsx";
+
+        if (string.IsNullOrWhiteSpace(token) ||
+            string.IsNullOrWhiteSpace(owner) ||
+            string.IsNullOrWhiteSpace(repo))
+        {
+            _logger.LogWarning("GitHub sync skipped: missing GITHUB_TOKEN, GITHUB_OWNER, or GITHUB_REPO.");
+            return;
+        }
+
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("TechHubApi-DotNet8");
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+
+            var getUrl = $"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}";
+            string? sha = null;
+
+            var getResp = await client.GetAsync(getUrl);
+            if (getResp.IsSuccessStatusCode)
+            {
+                var getJson = await getResp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(getJson);
+                if (doc.RootElement.TryGetProperty("sha", out var shaProp))
+                    sha = shaProp.GetString();
+            }
+            else if ((int)getResp.StatusCode != 404)
+            {
+                var err = await getResp.Content.ReadAsStringAsync();
+                _logger.LogError("GitHub GET failed ({Status}): {Error}", (int)getResp.StatusCode, err);
+                return;
+            }
+
+            var putUrl = $"https://api.github.com/repos/{owner}/{repo}/contents/{path}";
+            var payload = sha != null
+                ? (object)new
+                {
+                    message = commitMessage,
+                    content = Convert.ToBase64String(fileBytes),
+                    branch = branch,
+                    sha = sha
+                }
+                : new
+                {
+                    message = commitMessage,
+                    content = Convert.ToBase64String(fileBytes),
+                    branch = branch
+                };
+
+            var jsonContent = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            var putResp = await client.PutAsync(putUrl, jsonContent);
+
+            if (putResp.IsSuccessStatusCode)
+            {
+                _logger.LogInformation("GitHub sync succeeded for {Path} on branch {Branch}.", path, branch);
+            }
+            else
+            {
+                var err = await putResp.Content.ReadAsStringAsync();
+                _logger.LogError("GitHub PUT failed ({Status}): {Error}", (int)putResp.StatusCode, err);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "GitHub sync threw an exception.");
+        }
     }
 
     private static string ReadDateCell(IXLCell cell)
@@ -72,7 +164,7 @@ public class ExcelDbService
                     row.Cell(3).GetString().Trim() == oldPwd.Trim())
                 {
                     row.Cell(3).Value = newPwd.Trim();
-                    wb.Save();
+                    SaveAndSync(wb);
                     return true;
                 }
             }
@@ -165,7 +257,7 @@ public class ExcelDbService
             SetKeyVal(ws, "CompanyWebsite", model.CompanyWebsite ?? "");
             SetKeyVal(ws, "CompanyLogoBase64", model.CompanyLogoBase64 ?? "");
             SetKeyVal(ws, "MenuLayoutJson", model.MenuLayoutJson ?? "");
-            wb.Save();
+            SaveAndSync(wb);
             return model;
         }
     }
@@ -224,7 +316,7 @@ public class ExcelDbService
             ws.Cell(newRow, 5).Value = item.FieldsSchema;
             ws.Cell(newRow, 6).Value = item.Description;
             ws.Cell(newRow, 7).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -244,7 +336,7 @@ public class ExcelDbService
             row.Cell(5).Value = item.FieldsSchema;
             row.Cell(6).Value = item.Description;
             row.Cell(7).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -424,7 +516,7 @@ public class ExcelDbService
             }
 
             AppendPaymentTx(wb, tx.ParentType, tx.ParentId, tx.ReferenceNo, tx.PaymentDate, tx.Amount, tx.PaymentMode, tx.Notes, tx.AttachmentsJson);
-            wb.Save();
+            SaveAndSync(wb);
             return tx;
         }
     }
@@ -543,7 +635,7 @@ public class ExcelDbService
             ws.Cell(newRow, 11).Value = item.Gstin;
             ws.Cell(newRow, 12).Value = item.CreatedDate;
             ws.Cell(newRow, 13).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -567,7 +659,7 @@ public class ExcelDbService
             row.Cell(10).Value = item.PinCode;
             row.Cell(11).Value = item.Gstin;
             row.Cell(13).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -619,7 +711,7 @@ public class ExcelDbService
             ws.Cell(newRow, 8).Value = item.PaymentMode;
             ws.Cell(newRow, 9).Value = item.Notes;
             ws.Cell(newRow, 10).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -728,7 +820,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Stock", item.Id, $"STK-{item.Id:D3}", item.AddedDate, item.PaidToVendor, "Initial Vendor Payment", "Paid at Stock Entry");
             }
 
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -768,7 +860,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Stock", id, $"STK-{id:D3}", DateTime.Now.ToString("yyyy-MM-dd"), item.PaidToVendor - prevPaid, "Vendor Payment Update", "Updated Paid to Vendor");
             }
 
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -879,7 +971,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Service", sId, srvNo, payDate, deduct, req.PaymentMode, string.IsNullOrWhiteSpace(req.Notes) ? "Customer Balance Settlement" : req.Notes, req.AttachmentsJson);
             }
 
-            wb.Save();
+            SaveAndSync(wb);
 
             decimal newPurchaseDue = pWs.RowsUsed().Skip(1)
                 .Where(r => r.Cell(4).GetValue<int>() == customerId)
@@ -916,7 +1008,7 @@ public class ExcelDbService
             ws.Cell(newRow, 12).Value = item.Gstin;
             ws.Cell(newRow, 13).Value = item.CreatedDate;
             ws.Cell(newRow, 14).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -942,7 +1034,7 @@ public class ExcelDbService
             row.Cell(11).Value = item.PinCode;
             row.Cell(12).Value = item.Gstin;
             row.Cell(14).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1119,7 +1211,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Purchase", item.Id, item.InvoiceNo, item.PurchaseDate, item.PaidAmount, item.PaymentMode, "Initial Payment at Sales Billing");
             }
 
-            wb.Save();
+            SaveAndSync(wb);
             return (true, "Sales invoice saved and stock updated.", item);
         }
     }
@@ -1229,7 +1321,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Purchase", id, invNo, DateTime.Now.ToString("yyyy-MM-dd"), item.PaidAmount - prevPaid, item.PaymentMode, "Invoice Payment Update");
             }
 
-            wb.Save();
+            SaveAndSync(wb);
             return (true, "Sales invoice updated and stock adjusted.");
         }
     }
@@ -1258,7 +1350,7 @@ public class ExcelDbService
             }
 
             row.Delete();
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1339,7 +1431,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Service", item.Id, item.ServiceNo, item.ServiceDate, item.PaidAmount, "Cash / UPI", "Initial Payment at Service Entry");
             }
 
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -1382,7 +1474,7 @@ public class ExcelDbService
                 AppendPaymentTx(wb, "Service", id, srvNo, DateTime.Now.ToString("yyyy-MM-dd"), item.PaidAmount - prevPaid, "Cash / UPI", "Service Payment Update");
             }
 
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1476,7 +1568,7 @@ public class ExcelDbService
             ws.Cell(newRow, 15).Value = item.ClosedDate;
             ws.Cell(newRow, 16).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
 
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -1507,7 +1599,7 @@ public class ExcelDbService
             row.Cell(15).Value = item.ClosedDate;
             row.Cell(16).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
 
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1524,7 +1616,7 @@ public class ExcelDbService
 
             row.Cell(14).Value = "Closed";
             row.Cell(15).Value = DateTime.Now.ToString("yyyy-MM-dd");
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1544,7 +1636,7 @@ public class ExcelDbService
             if (!string.IsNullOrWhiteSpace(req.Notes)) row.Cell(13).Value = req.Notes;
             row.Cell(14).Value = "Pending";
             row.Cell(15).Value = "";
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1684,7 +1776,7 @@ public class ExcelDbService
             ws.Cell(newRow, 5).Value = item.LocationNote;
             ws.Cell(newRow, 6).Value = item.CreatedDate;
             ws.Cell(newRow, 7).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -1702,7 +1794,7 @@ public class ExcelDbService
             row.Cell(4).Value = item.Category;
             row.Cell(5).Value = item.LocationNote;
             row.Cell(7).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1758,7 +1850,7 @@ public class ExcelDbService
             ws.Cell(newRow, 8).Value = item.Notes;
             ws.Cell(newRow, 9).Value = item.AddedDate;
             ws.Cell(newRow, 10).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -1783,7 +1875,7 @@ public class ExcelDbService
             row.Cell(7).Value = item.SerialOrTag;
             row.Cell(8).Value = item.Notes;
             row.Cell(10).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1930,7 +2022,7 @@ public class ExcelDbService
             ws.Cell(newRow, 17).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
 
             SyncCollectedItemToStoragePlace(wb, item);
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -1965,7 +2057,7 @@ public class ExcelDbService
             row.Cell(17).Value = string.IsNullOrWhiteSpace(item.AttachmentsJson) ? "[]" : item.AttachmentsJson;
 
             SyncCollectedItemToStoragePlace(wb, item);
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -1986,7 +2078,7 @@ public class ExcelDbService
 
             var receiptNo = row.Cell(2).GetString();
             SyncCollectedItemToStoragePlace(wb, new CustomerCollectedItemModel { ReceiptNo = receiptNo, Status = "Returned", StoragePlaceId = 0 });
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -2003,7 +2095,7 @@ public class ExcelDbService
             var receiptNo = row.Cell(2).GetString();
             SyncCollectedItemToStoragePlace(wb, new CustomerCollectedItemModel { ReceiptNo = receiptNo, Status = "Returned", StoragePlaceId = 0 });
             row.Delete();
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
@@ -2058,7 +2150,7 @@ public class ExcelDbService
             ws.Cell(newRow, 4).Value = item.CreatedDate;
             ws.Cell(newRow, 5).Value = item.FileUrl;
             ws.Cell(newRow, 6).Value = item.Caption;
-            wb.Save();
+            SaveAndSync(wb);
             return item;
         }
     }
@@ -2075,7 +2167,7 @@ public class ExcelDbService
             var row = ws.RowsUsed().Skip(1).FirstOrDefault(r => r.Cell(1).GetValue<int>() == id);
             if (row == null) return false;
             row.Delete();
-            wb.Save();
+            SaveAndSync(wb);
             return true;
         }
     }
