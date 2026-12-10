@@ -105,6 +105,77 @@ public class ExcelDbService
             _logger.LogError(ex, "GitHub sync threw an exception.");
         }
     }
+    public void SaveUploadToGitHub(string fileName, byte[] fileBytes)
+{
+    var token = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+    var owner = Environment.GetEnvironmentVariable("GITHUB_OWNER");
+    var repo = Environment.GetEnvironmentVariable("GITHUB_REPO");
+    var branch = Environment.GetEnvironmentVariable("GITHUB_BRANCH") ?? "main";
+
+    if (string.IsNullOrWhiteSpace(token) ||
+        string.IsNullOrWhiteSpace(owner) ||
+        string.IsNullOrWhiteSpace(repo) ||
+        string.IsNullOrWhiteSpace(fileName) ||
+        fileBytes.Length == 0)
+    {
+        return;
+    }
+
+    var safeName = Path.GetFileName(fileName);
+    var repoPath = $"wwwroot/uploads/{safeName}";
+    var commitMessage = $"Upload image {safeName}";
+
+    Task.Run(async () =>
+    {
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("TechHubApi-DotNet8");
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+
+            var getUrl = $"https://api.github.com/repos/{owner}/{repo}/contents/{repoPath}?ref={branch}";
+            string? sha = null;
+
+            var getResp = await client.GetAsync(getUrl);
+            if (getResp.IsSuccessStatusCode)
+            {
+                var getJson = await getResp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(getJson);
+                if (doc.RootElement.TryGetProperty("sha", out var shaProp))
+                    sha = shaProp.GetString();
+            }
+
+            var putUrl = $"https://api.github.com/repos/{owner}/{repo}/contents/{repoPath}";
+            var payload = sha != null
+                ? (object)new
+                {
+                    message = commitMessage,
+                    content = Convert.ToBase64String(fileBytes),
+                    branch = branch,
+                    sha = sha
+                }
+                : new
+                {
+                    message = commitMessage,
+                    content = Convert.ToBase64String(fileBytes),
+                    branch = branch
+                };
+
+            var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            var putResp = await client.PutAsync(putUrl, content);
+
+            if (putResp.IsSuccessStatusCode)
+                _logger.LogInformation("Uploaded {Path} to GitHub.", repoPath);
+            else
+                _logger.LogError("GitHub image upload failed ({Status}): {Err}", (int)putResp.StatusCode, await putResp.Content.ReadAsStringAsync());
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "GitHub image upload error for {Path}.", repoPath);
+        }
+    }).GetAwaiter().GetResult();
+}
 
     private static string ReadDateCell(IXLCell cell)
     {
